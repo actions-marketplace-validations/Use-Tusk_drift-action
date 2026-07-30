@@ -9,10 +9,18 @@ const DEFAULT_INSTALL_SCRIPT_URL = 'https://cli.usetusk.ai/install.sh'
 const DEFAULT_RUN_COMMAND =
   'tusk run -c -p --ci --validate-suite-if-default-branch'
 const DEFAULT_CACHE_PATH = '~/.cache/tusk'
-const CLI_SOURCE_REPOSITORY = 'Use-Tusk/tusk-drift-cli'
+const CLI_SOURCE_REPOSITORY = 'Use-Tusk/tusk-cli'
 const DEFAULT_CLI_SOURCE_REF = 'main'
+const SUBID_BLOCK_SIZE = 65536
+const SUBID_MIN_START = 100000
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'y', 'on'])
 const FALSE_VALUES = new Set(['0', 'false', 'no', 'n', 'off'])
+
+type CommandResult = {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
 
 function parseBooleanInput(name: string, defaultValue: boolean): boolean {
   const raw = core.getInput(name).trim()
@@ -104,36 +112,262 @@ async function installFromReleaseScript(
   installScriptUrl: string,
   cliVersion: string
 ): Promise<void> {
-  const installCommand =
-    cliVersion === ''
-      ? `curl -fsSL ${shellQuote(installScriptUrl)} | sh`
-      : `curl -fsSL ${shellQuote(installScriptUrl)} | sh -s -- ${shellQuote(cliVersion)}`
+  core.startGroup('Install Tusk CLI (release)')
+  try {
+    const installCommand =
+      cliVersion === ''
+        ? `curl -fsSL ${shellQuote(installScriptUrl)} | sh`
+        : `curl -fsSL ${shellQuote(installScriptUrl)} | sh -s -- ${shellQuote(cliVersion)}`
 
-  await exec.exec('bash', ['-eo', 'pipefail', '-c', installCommand], {
-    cwd: workingDirectory
-  })
+    await exec.exec('bash', ['-eo', 'pipefail', '-c', installCommand], {
+      cwd: workingDirectory
+    })
+  } finally {
+    core.endGroup()
+  }
 }
 
 async function installFromSource(
   workingDirectory: string,
   ref: string
 ): Promise<void> {
-  await exec.exec('go', ['version'], { cwd: workingDirectory })
+  core.startGroup('Install Tusk CLI (source)')
+  try {
+    await exec.exec('go', ['version'], { cwd: workingDirectory })
 
-  const repoUrl = `https://github.com/${CLI_SOURCE_REPOSITORY}.git`
-  const installCommand =
-    `tmp_dir="$(mktemp -d)" && ` +
-    `trap 'rm -rf "$tmp_dir"' EXIT && ` +
-    `git clone --depth 1 --branch ${shellQuote(ref)} ${shellQuote(repoUrl)} "$tmp_dir/repo" && ` +
-    `cd "$tmp_dir/repo" && ` +
-    `go build -o tusk . && ` +
-    `install_dir="/usr/local/bin" && ` +
-    `if [ ! -w "$install_dir" ]; then install_dir="$HOME/.local/bin"; mkdir -p "$install_dir"; fi && ` +
-    `mv tusk "$install_dir/" && chmod +x "$install_dir/tusk"`
+    const repoUrl = `https://github.com/${CLI_SOURCE_REPOSITORY}.git`
+    const installCommand =
+      `tmp_dir="$(mktemp -d)" && ` +
+      `trap 'rm -rf "$tmp_dir"' EXIT && ` +
+      `git clone --depth 1 --branch ${shellQuote(ref)} ${shellQuote(repoUrl)} "$tmp_dir/repo" && ` +
+      `cd "$tmp_dir/repo" && ` +
+      `go build -o tusk . && ` +
+      `install_dir="/usr/local/bin" && ` +
+      `if [ ! -w "$install_dir" ]; then install_dir="$HOME/.local/bin"; mkdir -p "$install_dir"; fi && ` +
+      `mv tusk "$install_dir/" && chmod +x "$install_dir/tusk"`
 
-  await exec.exec('bash', ['-eo', 'pipefail', '-c', installCommand], {
-    cwd: workingDirectory
+    await exec.exec('bash', ['-eo', 'pipefail', '-c', installCommand], {
+      cwd: workingDirectory
+    })
+  } finally {
+    core.endGroup()
+  }
+}
+
+async function execCapture(
+  command: string,
+  args: string[]
+): Promise<CommandResult> {
+  let stdout = ''
+  let stderr = ''
+  const exitCode = await exec.exec(command, args, {
+    silent: true,
+    ignoreReturnCode: true,
+    listeners: {
+      stdout: (data: Buffer) => {
+        stdout += data.toString()
+      },
+      stderr: (data: Buffer) => {
+        stderr += data.toString()
+      }
+    }
   })
+
+  return {
+    exitCode,
+    stdout: stdout.trim(),
+    stderr: stderr.trim()
+  }
+}
+
+async function resolveCommandPath(command: string): Promise<string | null> {
+  const result = await execCapture('which', [command])
+  if (result.exitCode !== 0 || result.stdout === '') {
+    return null
+  }
+
+  return result.stdout.split(/\r?\n/, 1)[0] ?? null
+}
+
+function summarizeFailure(result: CommandResult): string {
+  const detail = (result.stderr || result.stdout).replace(/\s+/g, ' ').trim()
+  if (detail !== '') {
+    return detail
+  }
+
+  return `exit code ${result.exitCode}`
+}
+
+function isHostedLinuxRunner(): boolean {
+  if (process.platform !== 'linux') {
+    return false
+  }
+
+  // GitHub-hosted Linux images expose ImageOS; prefer that signal to avoid
+  // mutating arbitrary self-hosted runners when sandbox bootstrap fails.
+  return (
+    process.env['RUNNER_ENVIRONMENT'] === 'github-hosted' ||
+    process.env['ImageOS'] !== undefined
+  )
+}
+
+async function runLinuxSandboxPreflight(): Promise<CommandResult> {
+  return execCapture('bwrap', [
+    '--ro-bind',
+    '/',
+    '/',
+    '--unshare-user',
+    '--uid',
+    '0',
+    '--gid',
+    '0',
+    '--',
+    '/bin/true'
+  ])
+}
+
+async function ensureUidmapInstalled(): Promise<void> {
+  const newuidmapPath = await resolveCommandPath('newuidmap')
+  const newgidmapPath = await resolveCommandPath('newgidmap')
+  if (newuidmapPath !== null && newgidmapPath !== null) {
+    return
+  }
+
+  await exec.exec('sudo', ['apt-get', 'install', '-y', 'uidmap'])
+}
+
+async function ensureSubidEntry(filePath: string): Promise<void> {
+  const script = `
+set -euo pipefail
+user_name="$(whoami)"
+block_size=${SUBID_BLOCK_SIZE}
+min_start=${SUBID_MIN_START}
+
+sudo touch ${shellQuote(filePath)}
+if sudo grep -q "^$user_name:" ${shellQuote(filePath)}; then
+  exit 0
+fi
+
+start="$(
+  sudo awk -F: -v block_size="$block_size" -v min_start="$min_start" '
+    BEGIN { max = min_start - 1 }
+    NF >= 3 {
+      start = $2 + 0
+      count = $3 + 0
+      end = start + count - 1
+      if (end > max) max = end
+    }
+    END {
+      next = max + 1
+      if (next < min_start) next = min_start
+      rem = next % block_size
+      if (rem != 0) next += block_size - rem
+      print next
+    }
+  ' ${shellQuote(filePath)}
+)"
+
+printf '%s\\n' "$user_name:$start:$block_size" | sudo tee -a ${shellQuote(filePath)} >/dev/null
+`.trim()
+
+  await exec.exec('bash', ['-eo', 'pipefail', '-c', script])
+}
+
+async function ensureBwrapSetuid(bwrapPath: string): Promise<void> {
+  const status = await execCapture('bash', [
+    '-eo',
+    'pipefail',
+    '-c',
+    `test -u ${shellQuote(bwrapPath)}`
+  ])
+  if (status.exitCode === 0) {
+    return
+  }
+
+  await exec.exec('sudo', ['chmod', 'u+s', bwrapPath])
+}
+
+async function installSandboxDeps(): Promise<void> {
+  if (process.platform !== 'linux') {
+    return
+  }
+
+  const missing: string[] = []
+  for (const bin of ['bwrap', 'socat']) {
+    if ((await resolveCommandPath(bin)) === null) {
+      missing.push(bin === 'bwrap' ? 'bubblewrap' : bin)
+    }
+  }
+
+  if (missing.length > 0) {
+    core.startGroup(`Installing sandbox dependencies: ${missing.join(', ')}`)
+    try {
+      await exec.exec('sudo', ['apt-get', 'install', '-y', ...missing])
+    } catch (error) {
+      if (error instanceof Error) {
+        core.warning(
+          `Failed to install sandbox dependencies: ${error.message}. Sandboxing may be unavailable.`
+        )
+      }
+    } finally {
+      core.endGroup()
+    }
+  }
+
+  const bwrapPath = await resolveCommandPath('bwrap')
+  if (bwrapPath === null) {
+    return
+  }
+
+  const preflight = await runLinuxSandboxPreflight()
+  if (preflight.exitCode === 0) {
+    return
+  }
+
+  const preflightSummary = summarizeFailure(preflight)
+  core.info(`Linux sandbox preflight failed: ${preflightSummary}`)
+
+  if (!isHostedLinuxRunner()) {
+    core.warning(
+      `Linux sandbox preflight failed: ${preflightSummary}. This action will not modify this runner automatically. To enable strict replay sandboxing, install uidmap, configure /etc/subuid and /etc/subgid, and ensure bwrap is setuid.`
+    )
+    return
+  }
+
+  const sudoPath = await resolveCommandPath('sudo')
+  if (sudoPath === null) {
+    core.warning(
+      `Linux sandbox preflight failed: ${preflightSummary}. sudo is unavailable, so the action cannot repair sandbox support automatically.`
+    )
+    return
+  }
+
+  core.startGroup('Repair Linux sandbox support')
+  try {
+    await ensureUidmapInstalled()
+    await ensureSubidEntry('/etc/subuid')
+    await ensureSubidEntry('/etc/subgid')
+    await ensureBwrapSetuid(bwrapPath)
+  } catch (error) {
+    if (error instanceof Error) {
+      core.warning(
+        `Failed to repair Linux sandbox support: ${error.message}. Strict replay sandboxing may be unavailable.`
+      )
+    }
+    return
+  } finally {
+    core.endGroup()
+  }
+
+  const repairedPreflight = await runLinuxSandboxPreflight()
+  if (repairedPreflight.exitCode !== 0) {
+    core.warning(
+      `Linux sandbox preflight still failing after repair: ${summarizeFailure(repairedPreflight)}. Strict replay sandboxing may be unavailable.`
+    )
+    return
+  }
+
+  core.info('Linux sandbox preflight passed after repair')
 }
 
 /**
@@ -197,6 +431,8 @@ export async function run(): Promise<void> {
     } else {
       await installFromSource(workingDirectory, cliSourceRef)
     }
+
+    await installSandboxDeps()
 
     try {
       const version = await readTuskVersion()
